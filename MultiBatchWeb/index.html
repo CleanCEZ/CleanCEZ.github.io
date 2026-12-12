@@ -1,0 +1,579 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MultiBatch Web</title>
+<meta name="claude:search" content="MultiBatch Web is a slick, minimal terminal-style web console of pentest and OSINT utilities. The viewer types commands into a phosphor-green CRT terminal: public IP, IP geolocation, DNS and reverse-DNS, RDAP whois, breach-password check, Base64/hex/URL and JWT decoding, MD5/SHA/NTLM hashing, secure password and token generation, password-strength checks, and a CIDR subnet calculator. It is a browser rewrite of the MultiBatch batch toolkit, keeping only tools that work safely in a sandboxed browser.">
+<style>
+  :root{
+    --bg:#070a07;
+    --fg:#4cff8f;
+    --dim:#2a7f52;
+    --accent:#7affb0;
+    --warn:#ffd24c;
+    --err:#ff5c5c;
+    --glow:0 0 6px rgba(76,255,143,.45);
+    --mono:"SF Mono",ui-monospace,"Cascadia Code","JetBrains Mono",Consolas,"Liberation Mono",Menlo,monospace;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0}
+  body{
+    background:var(--bg);
+    color:var(--fg);
+    font-family:var(--mono);
+    font-size:14px;
+    line-height:1.5;
+    overflow:hidden;
+    -webkit-font-smoothing:antialiased;
+  }
+  /* CRT frame */
+  #crt{
+    position:fixed;inset:0;
+    padding:18px;
+    display:flex;flex-direction:column;
+    text-shadow:var(--glow);
+  }
+  /* scanlines + vignette overlays */
+  #crt::before{
+    content:"";position:fixed;inset:0;pointer-events:none;z-index:50;
+    background:repeating-linear-gradient(to bottom,rgba(0,0,0,0) 0,rgba(0,0,0,0) 2px,rgba(0,0,0,.18) 3px,rgba(0,0,0,0) 4px);
+    mix-blend-mode:multiply;
+  }
+  #crt::after{
+    content:"";position:fixed;inset:0;pointer-events:none;z-index:51;
+    background:radial-gradient(120% 120% at 50% 50%,rgba(0,0,0,0) 55%,rgba(0,0,0,.55) 100%);
+  }
+  #screen{
+    flex:1;overflow-y:auto;overflow-x:auto;
+    padding-right:6px;
+    scrollbar-width:thin;scrollbar-color:var(--dim) transparent;
+  }
+  #screen::-webkit-scrollbar{width:8px;height:8px}
+  #screen::-webkit-scrollbar-thumb{background:var(--dim);border-radius:4px}
+  pre{margin:0;font:inherit;white-space:pre;color:var(--accent)}
+  .line{white-space:pre-wrap;word-break:break-word}
+  .dim{color:var(--dim)}
+  .accent{color:var(--accent)}
+  .warn{color:var(--warn)}
+  .err{color:var(--err)}
+  .b{font-weight:700}
+  a{color:var(--accent);text-decoration:underline}
+  table.kv{border-collapse:collapse;margin:2px 0}
+  table.kv td{padding:0 14px 0 0;vertical-align:top;white-space:pre-wrap;word-break:break-word}
+  table.kv td.k{color:var(--dim)}
+
+  /* input line */
+  #inputline{display:flex;align-items:center;flex-wrap:wrap;padding-top:6px}
+  #prompt{color:var(--accent);white-space:pre}
+  #entrywrap{position:relative;display:inline-flex;align-items:center}
+  #entry{
+    background:transparent;border:0;outline:0;color:var(--fg);
+    font:inherit;text-shadow:var(--glow);
+    caret-color:transparent;padding:0;margin:0;
+    width:2px;
+  }
+  #mirror{position:absolute;visibility:hidden;white-space:pre;left:0;top:0}
+  #cursor{
+    display:inline-block;width:.6em;height:1.15em;margin-left:-1px;
+    background:var(--fg);box-shadow:var(--glow);
+    animation:blink 1.05s steps(1) infinite;vertical-align:-2px;
+  }
+  #cursor.hide{opacity:0}
+  @keyframes blink{0%,50%{opacity:1}50.01%,100%{opacity:0}}
+  .boot{opacity:0;animation:fade .25s forwards}
+  @keyframes fade{to{opacity:1}}
+  @media (max-width:640px){ body{font-size:12px} #crt{padding:10px} }
+</style>
+</head>
+<body>
+<div id="crt">
+  <div id="screen" aria-live="polite"></div>
+  <div id="inputline">
+    <span id="prompt"><span class="accent">&gt;</span>&nbsp;</span>
+    <span id="entrywrap">
+      <input id="entry" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="command input">
+      <span id="mirror"></span>
+      <span id="cursor"></span>
+    </span>
+  </div>
+</div>
+
+<script>
+const screenEl = document.getElementById('screen');
+const entry = document.getElementById('entry');
+const mirror = document.getElementById('mirror');
+const cursor = document.getElementById('cursor');
+
+const BANNER =
+` __  __ _   _ _  _____ ___ ___   _ _____ ___ _  _
+|  \\/  | | | | ||_   _|_ _| _ ) /_\\_   _/ __| || |
+| |\\/| | |_| | |__| |  | || _ \\/ _ \\| || (__| __ |
+|_|  |_|\\___/|____|_| |___|___/_/ \\_\\_| \\___|_||_|`;
+
+const esc = s => String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+function out(html, cls){
+  const d = document.createElement('div');
+  d.className = 'line boot' + (cls?(' '+cls):'');
+  d.innerHTML = html;
+  screenEl.appendChild(d);
+  screenEl.scrollTop = screenEl.scrollHeight;
+  return d;
+}
+function raw(text, cls){ out(esc(text), cls); }
+function kv(pairs){
+  const rows = pairs.map(([k,v])=>`<tr><td class="k">${esc(k)}</td><td>${esc(v)}</td></tr>`).join('');
+  out(`<table class="kv">${rows}</table>`);
+}
+function gap(){ out('&nbsp;'); }
+
+// ---------- networking helpers ----------
+async function getJSON(url, opts){
+  const r = await fetch(url, opts);
+  if(!r.ok) throw new Error('HTTP '+r.status);
+  return r.json();
+}
+
+async function cmd_myip(){
+  raw('Resolving public IP...', 'dim');
+  try{
+    const d = await getJSON('https://api.ipify.org?format=json');
+    kv([['PUBLIC IP', d.ip]]);
+  }catch(e){ raw('Could not reach IP service. ('+e.message+')','err'); }
+}
+
+async function cmd_geo(args){
+  let ip = args[0] || '';
+  try{
+    if(!ip){
+      raw('No IP given — geolocating your own public IP...','dim');
+      const self = await getJSON('https://api.ipify.org?format=json');
+      ip = self.ip;
+    }
+    raw('Querying ipinfo.io for '+ip+' ...','dim');
+    const d = await getJSON('https://ipinfo.io/'+encodeURIComponent(ip)+'/json');
+    if(d.error){ raw('ipinfo: '+(d.error.message||'lookup failed'),'err'); return; }
+    kv([
+      ['IP',       d.ip || ip],
+      ['Hostname', d.hostname || 'Not listed'],
+      ['ISP / Org',d.org || 'Not listed'],
+      ['City',     d.city || 'Not listed'],
+      ['Region',   d.region || 'Not listed'],
+      ['Country',  d.country || 'Not listed'],
+      ['Postal',   d.postal || 'Not listed'],
+      ['Location', d.loc || 'Not listed'],
+      ['Timezone', d.timezone || 'Not listed'],
+    ]);
+  }catch(e){ raw('Geolocation failed. ('+e.message+')','err'); }
+}
+
+const DNS_TYPES = ['A','AAAA','MX','TXT','NS','CNAME'];
+async function cmd_dns(args){
+  const name = args[0];
+  if(!name){ raw('usage: dns <domain> [type]','warn'); return; }
+  const type = (args[1]||'A').toUpperCase();
+  raw(`Resolving ${name} (${type}) ...`,'dim');
+  try{
+    const d = await getJSON(`https://dns.google/resolve?name=${encodeURIComponent(name)}&type=${encodeURIComponent(type)}`);
+    if(d.Status !== 0){ raw('DNS query returned status '+d.Status+' (NXDOMAIN or error).','err'); return; }
+    if(!d.Answer || !d.Answer.length){ raw('No records of type '+type+' found.','warn'); return; }
+    kv(d.Answer.map(a=>[typeName(a.type), a.data]));
+  }catch(e){ raw('DNS lookup failed. ('+e.message+')','err'); }
+}
+
+async function cmd_rdns(args){
+  const ip = args[0];
+  if(!ip || !/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)){ raw('usage: rdns <ipv4 address>','warn'); return; }
+  const rev = ip.split('.').reverse().join('.') + '.in-addr.arpa';
+  raw('Reverse-resolving '+ip+' ...','dim');
+  try{
+    const d = await getJSON(`https://dns.google/resolve?name=${rev}&type=PTR`);
+    if(!d.Answer || !d.Answer.length){ raw('No PTR record found for '+ip+'.','warn'); return; }
+    kv(d.Answer.map(a=>['PTR', a.data]));
+  }catch(e){ raw('Reverse DNS failed. ('+e.message+')','err'); }
+}
+
+const TYPE_NAMES = {1:'A',28:'AAAA',15:'MX',16:'TXT',2:'NS',5:'CNAME',12:'PTR',6:'SOA'};
+function typeName(n){ return TYPE_NAMES[n] || ('TYPE'+n); }
+
+function cmd_help(){
+  gap();
+  out('<span class="accent b">RECON / OSINT</span>');
+  kv([
+    ['myip',          'public IP'],
+    ['geo [ip]',      'geolocate IP'],
+    ['dns <d> [type]','DNS records'],
+    ['rdns <ip>',     'reverse DNS'],
+    ['whois <q>',     'RDAP domain/IP'],
+    ['pwned <pw>',    'breach check'],
+  ]);
+  out('<span class="accent b">ENCODE</span>');
+  kv([
+    ['b64 enc|dec <t>', 'Base64'],
+    ['hex enc|dec <t>', 'hex'],
+    ['url enc|dec <t>', 'URL encoding'],
+    ['jwt <token>',     'decode JWT'],
+  ]);
+  out('<span class="accent b">CRYPTO / GEN</span>');
+  kv([
+    ['hash <algo> <t>', 'md5/sha1/256/384/512/ntlm'],
+    ['gen pass [len]',  'random password'],
+    ['gen token [n]',   'random token'],
+    ['uuid',            'random UUID'],
+    ['pwcheck <pw>',    'password strength'],
+  ]);
+  out('<span class="accent b">MISC</span>');
+  kv([
+    ['cidr <a.b.c.d/n>','subnet calc'],
+    ['banner',          'reprint banner'],
+    ['about',           'about'],
+    ['clear',           'clear screen'],
+  ]);
+  out('<span class="dim">↑/↓ history · network cmds need a real browser</span>');
+  gap();
+}
+
+function cmd_about(){
+  gap();
+  out('<span class="accent b">MultiBatch — Web Edition</span>');
+  raw('A browser rewrite of the MultiBatch batch toolkit, keeping only the');
+  raw('utilities that run safely inside a sandboxed browser:');
+  raw('  recon/OSINT (IP, geo, DNS, RDAP, breach check),');
+  raw('  encoders (base64/hex/url/JWT), hashing (md5..sha512, ntlm),');
+  raw('  secure generators, password checks, and subnet math.');
+  gap();
+  out('<span class="warn">Not ported (a browser cannot do these, by design):</span>');
+  raw('  packet sniffing, port scanning, ARP/MAC, SMB & local bruteforce,');
+  raw('  WinRM remote shell. The ARP-spoof and DDoS "stresser" features');
+  raw('  were intentionally dropped — those are denial-of-service attacks.');
+  gap();
+  out('<span class="dim">Lookups use public APIs: api.ipify.org, ipinfo.io, dns.google.</span>');
+  gap();
+}
+
+// ---------- encoders ----------
+function splitMode(rest){
+  const m = rest.match(/^(\S+)\s?([\s\S]*)$/);
+  return m ? {mode:m[1].toLowerCase(), data:m[2]} : {mode:'', data:''};
+}
+function b64encode(s){ return btoa(unescape(encodeURIComponent(s))); }
+function b64decode(s){ return decodeURIComponent(escape(atob(s.trim()))); }
+function cmd_b64(args, rest){
+  const {mode,data} = splitMode(rest);
+  try{
+    if(mode==='enc') out(esc(b64encode(data)),'accent');
+    else if(mode==='dec') out(esc(b64decode(data)),'accent');
+    else raw('usage: b64 enc|dec <text>','warn');
+  }catch(e){ raw('invalid input: '+e.message,'err'); }
+}
+function cmd_hex(args, rest){
+  const {mode,data} = splitMode(rest);
+  if(mode==='enc'){
+    const bytes = new TextEncoder().encode(data);
+    out(esc([...bytes].map(b=>b.toString(16).padStart(2,'0')).join('')),'accent');
+  }else if(mode==='dec'){
+    const clean = data.replace(/[^0-9a-fA-F]/g,'');
+    if(clean.length%2){ raw('hex string has odd length','err'); return; }
+    const bytes = new Uint8Array((clean.match(/../g)||[]).map(h=>parseInt(h,16)));
+    try{ out(esc(new TextDecoder().decode(bytes)),'accent'); }catch(e){ raw('not valid UTF-8','err'); }
+  }else raw('usage: hex enc|dec <text>','warn');
+}
+function cmd_url(args, rest){
+  const {mode,data} = splitMode(rest);
+  if(mode==='enc') out(esc(encodeURIComponent(data)),'accent');
+  else if(mode==='dec'){ try{ out(esc(decodeURIComponent(data)),'accent'); }catch(e){ raw('invalid percent-encoding','err'); } }
+  else raw('usage: url enc|dec <text>','warn');
+}
+
+// ---------- JWT ----------
+function b64urlDecode(s){ s=s.replace(/-/g,'+').replace(/_/g,'/'); while(s.length%4)s+='='; return decodeURIComponent(escape(atob(s))); }
+function cmd_jwt(args, rest){
+  const tok = rest.trim();
+  if(!tok){ raw('usage: jwt <token>','warn'); return; }
+  const parts = tok.split('.');
+  if(parts.length<2){ raw('not a JWT (expected header.payload.signature)','err'); return; }
+  const pretty = p => { try{ return JSON.stringify(JSON.parse(b64urlDecode(p)),null,2); }catch(e){ return '[unreadable: '+e.message+']'; } };
+  out('<span class="accent b">HEADER</span>');
+  out(`<pre>${esc(pretty(parts[0]))}</pre>`);
+  out('<span class="accent b">PAYLOAD</span>');
+  out(`<pre>${esc(pretty(parts[1]))}</pre>`);
+  if(parts[2]) out('<span class="dim">signature present ('+parts[2].length+' chars) — not verified; verification needs the signing secret/key.</span>');
+  try{
+    const pl = JSON.parse(b64urlDecode(parts[1]));
+    const stamps=[];
+    for(const k of ['iat','nbf','exp']){ if(pl[k]) stamps.push([k, new Date(pl[k]*1000).toISOString()]); }
+    if(stamps.length){ out('<span class="dim">timestamps:</span>'); kv(stamps); }
+    if(pl.exp){ out(pl.exp*1000 < Date.now() ? '<span class="err b">token is EXPIRED</span>' : '<span class="accent">token not expired</span>'); }
+  }catch(e){}
+}
+
+// ---------- hashing ----------
+function toHexWord(n){ let h=''; for(let i=0;i<4;i++) h+=((n>>>(i*8))&255).toString(16).padStart(2,'0'); return h; }
+function md5(str){ return md5bytes(new TextEncoder().encode(str)); }
+function md5bytes(msg){
+  const rl=(x,c)=>(x<<c)|(x>>>(32-c)), add=(a,b)=>(a+b)|0;
+  const s=[7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,
+           4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21];
+  const K=[]; for(let i=0;i<64;i++) K[i]=(Math.floor(Math.abs(Math.sin(i+1))*4294967296))|0;
+  const ml=msg.length, buf=new Uint8Array(((ml+8)>>6)*64+64);
+  buf.set(msg); buf[ml]=0x80;
+  const dv=new DataView(buf.buffer);
+  dv.setUint32(buf.length-8,(ml*8)>>>0,true); dv.setUint32(buf.length-4,Math.floor(ml*8/4294967296)>>>0,true);
+  let a0=0x67452301,b0=0xefcdab89,c0=0x98badcfe,d0=0x10325476;
+  for(let off=0;off<buf.length;off+=64){
+    const M=[]; for(let i=0;i<16;i++) M[i]=dv.getUint32(off+i*4,true);
+    let A=a0,B=b0,C=c0,D=d0;
+    for(let i=0;i<64;i++){
+      let F,g;
+      if(i<16){F=(B&C)|(~B&D);g=i;}
+      else if(i<32){F=(D&B)|(~D&C);g=(5*i+1)%16;}
+      else if(i<48){F=B^C^D;g=(3*i+5)%16;}
+      else{F=C^(B|~D);g=(7*i)%16;}
+      F=add(add(add(F,A),K[i]),M[g]); A=D;D=C;C=B;B=add(B,rl(F,s[i]));
+    }
+    a0=add(a0,A);b0=add(b0,B);c0=add(c0,C);d0=add(d0,D);
+  }
+  return toHexWord(a0)+toHexWord(b0)+toHexWord(c0)+toHexWord(d0);
+}
+function ntlm(str){
+  const u=new Uint8Array(str.length*2);
+  for(let i=0;i<str.length;i++){ const c=str.charCodeAt(i); u[i*2]=c&255; u[i*2+1]=(c>>8)&255; }
+  return md4bytes(u);
+}
+function md4bytes(msg){
+  const rl=(x,c)=>((x<<c)|(x>>>(32-c)))>>>0;
+  const add=(...v)=>{let s=0;for(const x of v)s=(s+x)|0;return s;};
+  const ml=msg.length, buf=new Uint8Array(((ml+8)>>6)*64+64);
+  buf.set(msg); buf[ml]=0x80;
+  const dv=new DataView(buf.buffer);
+  dv.setUint32(buf.length-8,(ml*8)>>>0,true); dv.setUint32(buf.length-4,Math.floor(ml*8/4294967296)>>>0,true);
+  let a=0x67452301,b=0xefcdab89,c=0x98badcfe,d=0x10325476;
+  for(let off=0;off<buf.length;off+=64){
+    const X=[]; for(let i=0;i<16;i++) X[i]=dv.getUint32(off+i*4,true);
+    let A=a,B=b,C=c,D=d;
+    const F=(x,y,z)=>(x&y)|(~x&z), G=(x,y,z)=>(x&y)|(x&z)|(y&z), H=(x,y,z)=>x^y^z;
+    const FF=(a,b,c,d,k,s)=>rl(add(a,F(b,c,d),X[k]),s);
+    const GG=(a,b,c,d,k,s)=>rl(add(a,G(b,c,d),X[k],0x5a827999),s);
+    const HH=(a,b,c,d,k,s)=>rl(add(a,H(b,c,d),X[k],0x6ed9eba1),s);
+    for(let i=0;i<16;i+=4){ A=FF(A,B,C,D,i,3); D=FF(D,A,B,C,i+1,7); C=FF(C,D,A,B,i+2,11); B=FF(B,C,D,A,i+3,19); }
+    const o2=[0,4,8,12,1,5,9,13,2,6,10,14,3,7,11,15];
+    for(let i=0;i<16;i+=4){ A=GG(A,B,C,D,o2[i],3); D=GG(D,A,B,C,o2[i+1],5); C=GG(C,D,A,B,o2[i+2],9); B=GG(B,C,D,A,o2[i+3],13); }
+    const o3=[0,8,4,12,2,10,6,14,1,9,5,13,3,11,7,15];
+    for(let i=0;i<16;i+=4){ A=HH(A,B,C,D,o3[i],3); D=HH(D,A,B,C,o3[i+1],9); C=HH(C,D,A,B,o3[i+2],11); B=HH(B,C,D,A,o3[i+3],15); }
+    a=add(a,A);b=add(b,B);c=add(c,C);d=add(d,D);
+  }
+  return toHexWord(a)+toHexWord(b)+toHexWord(c)+toHexWord(d);
+}
+async function cmd_hash(args, rest){
+  const {mode,data} = splitMode(rest);
+  const algo = mode;
+  const subtle = {sha1:'SHA-1', sha256:'SHA-256', sha384:'SHA-384', sha512:'SHA-512'};
+  if(!algo){ raw('usage: hash <md5|sha1|sha256|sha384|sha512|ntlm> <text>','warn'); return; }
+  if(data===''){ raw('nothing to hash','warn'); return; }
+  try{
+    let hex;
+    if(algo==='md5') hex = md5(data);
+    else if(algo==='ntlm') hex = ntlm(data).toUpperCase();
+    else if(subtle[algo]){
+      const buf = await crypto.subtle.digest(subtle[algo], new TextEncoder().encode(data));
+      hex = [...new Uint8Array(buf)].map(b=>b.toString(16).padStart(2,'0')).join('');
+    } else { raw('unknown algo: '+algo,'err'); return; }
+    kv([[algo.toUpperCase(), hex]]);
+  }catch(e){ raw('hash failed: '+e.message,'err'); }
+}
+
+// ---------- generators ----------
+function uuidv4(){
+  if(crypto.randomUUID) return crypto.randomUUID();
+  const b=crypto.getRandomValues(new Uint8Array(16));
+  b[6]=(b[6]&0x0f)|0x40; b[8]=(b[8]&0x3f)|0x80;
+  const h=[...b].map(x=>x.toString(16).padStart(2,'0'));
+  return `${h.slice(0,4).join('')}-${h.slice(4,6).join('')}-${h.slice(6,8).join('')}-${h.slice(8,10).join('')}-${h.slice(10).join('')}`;
+}
+function cmd_uuid(){ out(esc(uuidv4()),'accent'); }
+function cmd_gen(args){
+  const kind=(args[0]||'pass').toLowerCase();
+  if(kind==='pass'){
+    const len=Math.min(256,Math.max(4,parseInt(args[1])||20));
+    const set='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()-_=+[]{}';
+    const r=crypto.getRandomValues(new Uint32Array(len));
+    let p=''; for(let i=0;i<len;i++) p+=set[r[i]%set.length];
+    kv([['PASSWORD',p],['length',len],['entropy', Math.round(len*Math.log2(set.length))+' bits']]);
+  }else if(kind==='token'){
+    const n=Math.min(256,Math.max(4,parseInt(args[1])||32));
+    const b=crypto.getRandomValues(new Uint8Array(n));
+    kv([['HEX',[...b].map(x=>x.toString(16).padStart(2,'0')).join('')],['BASE64',btoa(String.fromCharCode(...b))]]);
+  }else if(kind==='uuid'){ cmd_uuid(); }
+  else raw('usage: gen pass [len] | gen token [bytes] | gen uuid','warn');
+}
+
+// ---------- password strength ----------
+function cmd_pwcheck(args, rest){
+  const pw=rest;
+  if(!pw){ raw('usage: pwcheck <password>','warn'); return; }
+  let pool=0;
+  if(/[a-z]/.test(pw))pool+=26;
+  if(/[A-Z]/.test(pw))pool+=26;
+  if(/[0-9]/.test(pw))pool+=10;
+  if(/[^A-Za-z0-9]/.test(pw))pool+=33;
+  const bits=Math.round(pw.length*Math.log2(pool||1));
+  let verdict,cls;
+  if(bits<40){verdict='weak';cls='err';}
+  else if(bits<60){verdict='fair';cls='warn';}
+  else{verdict= bits<80 ? 'strong':'very strong';cls='accent';}
+  kv([['length',pw.length],['charset pool',pool],['entropy',bits+' bits']]);
+  out('strength: <span class="'+cls+' b">'+verdict+'</span>');
+  out('<span class="dim">estimate only; assumes randomness. Dictionary words &amp; patterns are far weaker — use `pwned` for a real breach check.</span>');
+}
+
+// ---------- HIBP breach check (k-anonymity) ----------
+async function cmd_pwned(args, rest){
+  const pw=rest;
+  if(!pw){ raw('usage: pwned <password>','warn'); return; }
+  raw('Hashing locally — only the first 5 chars of the SHA-1 are sent (k-anonymity)...','dim');
+  try{
+    const buf=await crypto.subtle.digest('SHA-1', new TextEncoder().encode(pw));
+    const hash=[...new Uint8Array(buf)].map(b=>b.toString(16).padStart(2,'0')).join('').toUpperCase();
+    const prefix=hash.slice(0,5), suffix=hash.slice(5);
+    const r=await fetch('https://api.pwnedpasswords.com/range/'+prefix);
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    const txt=await r.text();
+    const hit=txt.split('\n').map(l=>l.trim()).find(l=>l.split(':')[0]===suffix);
+    if(hit){ const n=Number(hit.split(':')[1]); out('<span class="err b">PWNED</span> — this password appears in '+n.toLocaleString()+' known breaches. Do not use it.'); }
+    else out('<span class="accent b">not found</span> in the Pwned Passwords corpus (absence is not a guarantee).');
+  }catch(e){ raw('breach check failed. ('+e.message+')','err'); }
+}
+
+// ---------- CIDR / subnet ----------
+function cmd_cidr(args){
+  const inp=args[0]||'';
+  const m=inp.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\/(\d{1,2})$/);
+  if(!m){ raw('usage: cidr <a.b.c.d/prefix>   e.g. cidr 192.168.1.0/24','warn'); return; }
+  const oct=[+m[1],+m[2],+m[3],+m[4]], pfx=+m[5];
+  if(oct.some(o=>o>255)||pfx>32){ raw('invalid address or prefix','err'); return; }
+  const ipn=((oct[0]<<24)|(oct[1]<<16)|(oct[2]<<8)|oct[3])>>>0;
+  const mask=pfx===0?0:(0xFFFFFFFF<<(32-pfx))>>>0;
+  const net=(ipn&mask)>>>0, bcast=(net|(~mask>>>0))>>>0;
+  const toIp=n=>[n>>>24&255,n>>>16&255,n>>>8&255,n&255].join('.');
+  const total=Math.pow(2,32-pfx), hosts=pfx>=31?total:total-2;
+  kv([
+    ['Network', toIp(net)+'/'+pfx],
+    ['Netmask', toIp(mask)],
+    ['Wildcard', toIp(~mask>>>0)],
+    ['Broadcast', toIp(bcast)],
+    ['First host', pfx>=31?toIp(net):toIp((net+1)>>>0)],
+    ['Last host', pfx>=31?toIp(bcast):toIp((bcast-1)>>>0)],
+    ['Total addrs', total.toLocaleString()],
+    ['Usable hosts', hosts.toLocaleString()],
+  ]);
+}
+
+// ---------- RDAP / whois ----------
+function vcardName(e){ try{ const fn=e.vcardArray[1].find(x=>x[0]==='fn'); return fn?fn[3]:''; }catch(_){ return ''; } }
+async function cmd_whois(args){
+  const q=args[0];
+  if(!q){ raw('usage: whois <domain|ip>','warn'); return; }
+  const isIp=/^\d{1,3}(\.\d{1,3}){3}$/.test(q) || q.includes(':');
+  const url='https://rdap.org/'+(isIp?'ip/':'domain/')+encodeURIComponent(q);
+  raw('RDAP lookup for '+q+' ...','dim');
+  try{
+    const d=await getJSON(url);
+    const rows=[];
+    if(d.ldhName) rows.push(['Domain', d.ldhName]);
+    if(d.handle) rows.push(['Handle', d.handle]);
+    if(d.startAddress) rows.push(['Range', d.startAddress+' – '+(d.endAddress||'')]);
+    if(d.name && isIp) rows.push(['Net name', d.name]);
+    if(d.country) rows.push(['Country', d.country]);
+    if(d.status) rows.push(['Status', [].concat(d.status).join(', ')]);
+    if(Array.isArray(d.events)) for(const ev of d.events) rows.push([ev.eventAction, (ev.eventDate||'').slice(0,10)]);
+    if(Array.isArray(d.nameservers)&&d.nameservers.length) rows.push(['Nameservers', d.nameservers.map(n=>n.ldhName).join(', ')]);
+    if(Array.isArray(d.entities)) for(const e of d.entities){ if((e.roles||[]).includes('registrar')){ const vn=vcardName(e); if(vn){ rows.push(['Registrar', vn]); break; } } }
+    if(!rows.length){ raw('no structured RDAP data returned.','warn'); return; }
+    kv(rows);
+  }catch(e){ raw('RDAP lookup failed (the registry may block browser requests). ('+e.message+')','err'); }
+}
+
+// ---------- dispatcher ----------
+const COMMANDS = {
+  myip: cmd_myip, geo: cmd_geo, dns: cmd_dns, rdns: cmd_rdns, whois: cmd_whois,
+  b64: cmd_b64, hex: cmd_hex, url: cmd_url, jwt: cmd_jwt, hash: cmd_hash,
+  gen: cmd_gen, uuid: cmd_uuid, pwcheck: cmd_pwcheck, pwned: cmd_pwned, cidr: cmd_cidr,
+  help: cmd_help, '?': cmd_help, about: cmd_about,
+  banner: printBanner,
+  clear: ()=>{ screenEl.innerHTML=''; },
+};
+
+async function run(rawInput){
+  const text = rawInput.trim();
+  out(`<span class="accent">&gt;</span> ${esc(rawInput)}`);
+  if(!text) return;
+  const parts = text.split(/\s+/);
+  const name = parts[0].toLowerCase();
+  const args = parts.slice(1);
+  const rest = text.slice(parts[0].length).replace(/^\s+/,'');
+  const fn = COMMANDS[name];
+  if(!fn){ raw(`command not found: ${name}  (try 'help')`,'err'); return; }
+  busy(true);
+  try{ await fn(args, rest); }
+  catch(e){ raw('error: '+e.message,'err'); }
+  finally{ busy(false); }
+}
+
+let isBusy = false;
+function busy(b){ isBusy=b; entry.disabled=b; cursor.classList.toggle('hide', b); if(!b){ entry.focus(); syncCursor(); } }
+
+// ---------- input: mirror + block cursor + history ----------
+const history = []; let hIdx = -1; let stash = '';
+function syncCursor(){ mirror.textContent = entry.value || ''; entry.style.width = Math.max(2, mirror.scrollWidth + 1) + 'px'; }
+entry.addEventListener('input', syncCursor);
+entry.addEventListener('keydown', e=>{
+  if(e.key==='Enter'){
+    e.preventDefault();
+    const v = entry.value;
+    if(v.trim()){ history.push(v); }
+    hIdx = history.length; stash='';
+    entry.value=''; syncCursor();
+    run(v);
+  }else if(e.key==='ArrowUp'){
+    e.preventDefault();
+    if(!history.length) return;
+    if(hIdx===history.length) stash=entry.value;
+    hIdx=Math.max(0,hIdx-1);
+    entry.value=history[hIdx]; syncCursor(); moveEnd();
+  }else if(e.key==='ArrowDown'){
+    e.preventDefault();
+    if(hIdx>=history.length) return;
+    hIdx++;
+    entry.value = hIdx>=history.length ? stash : history[hIdx];
+    syncCursor(); moveEnd();
+  }else if(e.key==='l' && e.ctrlKey){
+    e.preventDefault(); screenEl.innerHTML='';
+  }else if(e.key==='Tab'){ e.preventDefault(); }
+});
+function moveEnd(){ const n=entry.value.length; requestAnimationFrame(()=>entry.setSelectionRange(n,n)); }
+document.getElementById('crt').addEventListener('mousedown', e=>{
+  if(window.getSelection().toString()) return; // allow text selection
+  if(e.target.tagName!=='A'){ setTimeout(()=>entry.focus(),0); }
+});
+
+// ---------- boot ----------
+function printBanner(){
+  out(`<pre>${esc(BANNER)}</pre>`);
+}
+async function boot(){
+  entry.disabled=true;
+  const seq = [
+    ()=>printBanner(),
+    ()=>gap(),
+    ()=>out("Type <span class=\"accent\">help</span> for commands."),
+    ()=>gap(),
+  ];
+  for(const step of seq){ step(); await new Promise(r=>setTimeout(r,160)); }
+  busy(false);
+}
+syncCursor();
+boot();
+</script>
+</body>
+</html>
